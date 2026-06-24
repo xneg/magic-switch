@@ -284,11 +284,10 @@ private struct PeripheralRowView: View {
     switch connectionState {
     case .connected:
       Button("Release", action: primaryAction)
-        .disabled(!hasActivePeer)
         .help(
           hasActivePeer
             ? "Release this peripheral from this Mac. The peer Mac will take ownership automatically."
-            : "No peer Mac is currently available to take this peripheral. Releasing is disabled so it isn't left disconnected from both Macs."
+            : "Release this peripheral from this Mac (unpairs it), freeing it so another Mac can take it."
         )
     case .connecting:
       Button("Pairing…", action: {})

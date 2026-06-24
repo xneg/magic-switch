@@ -198,6 +198,14 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
   /// on.
   private var connectedBeforeSleep: Set<String> = []
 
+  /// MAC addresses released on sleep that should be treated as a *deliberate*
+  /// release — exactly like clicking Release: freed and left alone, never
+  /// auto-reclaimed on wake or adopted by the watcher. Cleared for a peripheral
+  /// only when the user explicitly takes it again (any connect path). This is
+  /// what makes "Release peripherals when this Mac sleeps" match the Release
+  /// button's terminal semantics rather than the auto-reconnect grab-back.
+  private var peripheralsLeftForSleep: Set<String> = []
+
   /// Global IOBluetooth connect observer. Fires for *any* device the OS
   /// pairs/connects, including ones the user connects via the system
   /// Bluetooth menu (not via Magic Switch). Used to keep the Peripheral tab
@@ -360,11 +368,8 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
     guard !registered.isEmpty else { return }
 
     let networkStore = NetworkDeviceStore.shared
-    // A trusted (non-mismatched) peer is *registered*, whether or not it's
-    // reachable this instant.
-    let hasTrustedPeer = networkStore.networkDevices.contains { $0.pendingFingerprint == nil }
-    // The subset of that which is reachable *now* — the target for the
-    // proactive push below.
+    // A trusted (non-mismatched) peer that's reachable *now* — the target for
+    // the proactive push below (only used when a peer actually exists).
     let presentPeer = networkStore.networkDevices.first(where: {
       $0.pendingFingerprint == nil && ($0.isActive || networkStore.isReachable($0.id))
     })
@@ -377,8 +382,12 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
     // re-pairing it on every wake would be pure churn. The wake reclaim brings
     // back whatever the peer didn't take (HOLDS_ONE-gated, so the two Macs never
     // fight over it).
-    let shouldRelease =
-      releaseOnSleep && PairingStore.shared.isPaired && hasTrustedPeer
+    // Release whenever the toggle is on, regardless of whether a trusted peer
+    // is registered. In a standalone (no-peer) setup this makes sleep free the
+    // peripheral with the same `remove`/unpair the Release button performs,
+    // rather than keeping it bonded to a Mac that's about to be unreachable.
+    // When a peer *is* present we still push it the released set below.
+    let shouldRelease = releaseOnSleep
 
     // If we're neither releasing nor going to chase peripherals on wake, skip
     // the IOBluetooth scan rather than block the (held) sleep transition to
@@ -408,9 +417,12 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
     connectedBeforeSleep = Set(connectedIDs)
     peripheralsReleasedForSleep = Set(releasedIDs)
     for id in releasedIDs {
-      // Keep the sleep-time disconnect notifications from arming the watcher;
-      // `reclaimPeripheralsAfterWake` re-arms these explicitly on wake.
+      // Keep the sleep-time disconnect notifications from arming the watcher.
       noteIntentionalRelease(id)
+      // Terminal release: mark it left-for-sleep and stop any reconnect watcher
+      // so wake neither re-arms nor adopts it — matching the Release button.
+      peripheralsLeftForSleep.insert(id)
+      disarmReconnect(id)
       setConnectionState(.disconnected, for: id)
     }
     if !connectedIDs.isEmpty {
@@ -469,6 +481,9 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
 
       if self.autoReconnect {
         for id in connected {
+          // Left-for-sleep peripherals were released on purpose — leave them
+          // (exactly like Release); don't reclaim or clear their release flag.
+          if self.peripheralsLeftForSleep.contains(id) { continue }
           // Anything we unpaired for sleep is no longer "intentionally
           // released" now that we're awake and want it back.
           if released.contains(id) { self.intentionalReleases.removeValue(forKey: id) }
@@ -487,6 +502,8 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
       // (Bonjour may not have re-resolved yet, but `executeHoldsOne` actually
       // connects, so reachability is decided there).
       for id in released {
+        // Left-for-sleep peripherals stay released (Release-button semantics).
+        if self.peripheralsLeftForSleep.contains(id) { continue }
         self.intentionalReleases.removeValue(forKey: id)
         guard let peripheral = self.peripherals.first(where: { $0.id == id }) else { continue }
         guard let device = NetworkDeviceStore.shared.networkDevices.first,
@@ -642,7 +659,11 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
       PairingStore.shared.isPaired,
       device.isActive
     else {
-      connectPeripheral(peripheral)
+      // No reachable peer to coordinate with. Take it locally via the
+      // peer-take path so it removes any stale local pairing and re-pairs —
+      // required to break a Magic device's single-host bond when it's
+      // currently bonded to the other Mac (which is asleep / lid closed).
+      connectPeripheralFromPeer(peripheral)
       return
     }
 
@@ -913,6 +934,9 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
     if let completion = completion {
       addConnectResultWaiter(for: peripheral.id, completion)
     }
+    // The user (or a peer take) is deliberately bringing this peripheral here,
+    // which overrides any "left for sleep" state from a previous sleep release.
+    peripheralsLeftForSleep.remove(peripheral.id)
     setConnectionState(.connecting, for: peripheral.id)
     schedulePairWatchdog(for: peripheral, announceTimeout: announcePairTimeout)
 
@@ -1395,6 +1419,9 @@ final class BluetoothPeripheralStore: NSObject, ObservableObject, BluetoothPerip
     }
     guard autoReconnect else { return }
     for peripheral in peripherals where connectionState(for: peripheral.id) == .disconnected {
+      // Skip peripherals deliberately released on sleep — they stay where they
+      // went until the user explicitly takes them back.
+      if peripheralsLeftForSleep.contains(peripheral.id) { continue }
       armReconnect(peripheral.id, adoption: true)
     }
   }

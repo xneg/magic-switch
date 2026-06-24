@@ -292,13 +292,14 @@ final class DropdownContentView: NSView {
     let enabled: Bool
     switch state {
     case .connecting, .releasing: enabled = false
-    case .connected: enabled = canSwitch
+    case .connected: enabled = true
     case .disconnected: enabled = true
     }
     row.isEnabled = enabled
-    // Dim only the "nowhere to send it" case; a pairing row keeps its normal
-    // colour alongside the "Pairing…" label.
-    let dimmed = state == .connected && !canSwitch
+    // Connected rows are always clickable: with a peer the click hands the
+    // peripheral off; with no peer it releases (unpairs) locally — so it never
+    // needs dimming.
+    let dimmed = false
     let textColor: NSColor = dimmed ? .tertiaryLabelColor : .labelColor
 
     let top = NSStackView()
@@ -348,7 +349,7 @@ final class DropdownContentView: NSView {
       row.toolTip =
         canSwitch
         ? "On this Mac — click to hand \(peripheral.name) to the other Mac."
-        : "On this Mac. No other Mac is reachable to hand it to."
+        : "On this Mac — click to release \(peripheral.name) (unpairs it)."
     case .disconnected:
       row.toolTip =
         canSwitch
@@ -401,8 +402,11 @@ final class DropdownContentView: NSView {
       if canSwitch {
         bluetoothStore.takePeripheralFromPeer(peripheral)
       } else {
-        // No peer to ask — pair it to this Mac directly over Bluetooth.
-        bluetoothStore.connectPeripheral(peripheral)
+        // No peer to ask — take it to this Mac directly over Bluetooth.
+        // Use the peer-take path so it removes any stale local pairing and
+        // re-pairs, which is required to break a Magic device's single-host
+        // bond when it's currently bonded to the other Mac.
+        bluetoothStore.connectPeripheralFromPeer(peripheral)
       }
     case .connecting, .releasing:
       break  // handoff in flight
